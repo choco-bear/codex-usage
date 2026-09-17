@@ -1,0 +1,242 @@
+import collections
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+import tempfile
+import unittest
+
+BASE = Path(__file__).resolve().parents[1]
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+m = load('usage', BASE / 'codex_usage.py')
+START = m.timestamp('2026-08-31T15:00:00Z')
+END = m.timestamp('2026-09-30T15:00:00Z')
+NOW = m.timestamp('2026-09-20T00:00:00Z')
+
+
+def row(kind, payload, when='2026-09-01T00:00:00Z'):
+    return json.dumps({'timestamp': when, 'type': kind, 'payload': payload}) + '\n'
+
+
+def meta(tid, source='vscode'):
+    return row('session_meta', {'id': tid, 'timestamp': '2026-09-01T00:00:00Z', 'source': source})
+
+
+def context(turn, model):
+    return row('turn_context', {'turn_id': turn, 'model': model})
+
+
+def response(tid, turn, rid, n=100):
+    return row('token_usage_record', {'thread_id': tid, 'turn_id': turn, 'response_id': rid,
+                                     'usage': {'input_tokens': n, 'cached_input_tokens': n // 2,
+                                               'output_tokens': 10, 'total_tokens': n + 10}})
+
+
+class UsageTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='codex-usage-test-')
+        self.base = Path(self.temp.name)
+        self.cache = self.base / 'cache'
+        self.file = self.base / 'a.jsonl'
+        self.file.write_text(meta('a') + context('t', 'alpha') + response('a', 't', 'r1'))
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def read(self, paths=None, cached=True, rebuild=False):
+        diag, stats = collections.Counter(), collections.Counter()
+        logs = m.read_logs(paths if paths is not None else [self.file], diag,
+                           self.cache if cached else None, rebuild, stats)
+        return logs, diag, stats
+
+    def assert_full_matches(self, paths=None):
+        cached = self.read(paths)
+        uncached = self.read(paths, cached=False)
+        self.assertEqual(cached[0], uncached[0])
+        self.assertEqual(cached[1], uncached[1])
+        self.assertEqual(m.aggregate(cached[0], START, END, NOW),
+                         m.aggregate(uncached[0], START, END, NOW))
+        return cached
+
+    def test_cold_warm_append_partial(self):
+        self.assertEqual(self.read()[2]['full_reads'], 1)
+        warm = self.read()
+        self.assertEqual(warm[2]['cached_files'], 1)
+        self.assertEqual(warm[2]['bytes_read'], 0)
+        extra = context('t2', 'beta') + response('a', 't2', 'r2', 200)
+        with self.file.open('a') as stream:
+            stream.write(extra[:-8])
+        partial = self.assert_full_matches()
+        self.assertEqual(partial[2]['appended_files'], 1)
+        with self.file.open('a') as stream:
+            stream.write(extra[-8:])
+        result = self.assert_full_matches()
+        self.assertEqual(result[2]['appended_files'], 1)
+        report = m.aggregate(result[0], START, END, NOW)
+        self.assertEqual(report['totals']['total_tokens'], 320)
+        self.assertEqual(report['sessions']['active_sessions'], 1)
+        self.assertEqual(sum(r['active_sessions'] for r in report['models']), 2)
+
+    def test_rewrite_truncate_replace_rebuild(self):
+        self.read()
+        self.file.write_text(self.file.read_text().replace('alpha', 'omega'))
+        self.assertEqual(self.assert_full_matches()[2]['full_reads'], 1)
+        self.file.write_text(meta('b'))
+        self.assertEqual(self.assert_full_matches()[2]['full_reads'], 1)
+        replacement = self.base / 'replacement'
+        replacement.write_text(meta('c') + context('z', 'gamma') + response('c', 'z', 'r3', 500))
+        os.replace(replacement, self.file)
+        self.assertEqual(self.assert_full_matches()[2]['full_reads'], 1)
+        self.assertEqual(self.read(rebuild=True)[2]['full_reads'], 1)
+
+    def test_deleted_archived_duplicate(self):
+        self.read()
+        archived = self.base / 'archived.jsonl'
+        self.file.rename(archived)
+        self.assert_full_matches([archived])
+        self.file.write_bytes(archived.read_bytes())
+        report = m.aggregate(self.read([self.file, archived])[0], START, END, NOW)
+        self.assertEqual(report['totals']['total_tokens'], 110)
+        self.assertEqual(report['sessions']['new_sessions'], 1)
+        self.assertEqual(self.read([])[0], [])
+
+    def test_default_combined_and_scopes(self):
+        sub, internal = self.base / 'sub.jsonl', self.base / 'internal.jsonl'
+        sub.write_text(meta('s', {'subagent': {'thread_spawn': {}}}) + context('s1', 'alpha') + response('s', 's1', 'r-s', 200))
+        internal.write_text(meta('i', {'subagent': {'other': 'guardian'}}) + context('i1', 'review') + response('i', 'i1', 'r-i', 300))
+        logs = self.read([self.file, sub, internal])[0]
+        combined = m.aggregate(logs, START, END, NOW)
+        self.assertEqual(combined['totals']['total_tokens'], 320)
+        self.assertEqual(len(combined['models']), 1)
+        self.assertEqual(combined['models'][0]['active_sessions'], 2)
+        self.assertEqual(combined['sessions'], {'new_sessions': 2, 'active_sessions': 2})
+        for scope, total in [('user', 110), ('subagent', 210), ('internal', 310), ('all', 630)]:
+            report = m.aggregate(logs, START, END, NOW, scope)
+            self.assertEqual(report['totals']['total_tokens'], total)
+        combined.update(month='2026-09', timezone='Asia/Seoul', as_of=NOW.isoformat(), scope='combined')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            m.display(combined)
+        self.assertEqual(out.getvalue().count('Model '), 2)  # table header and explanatory note
+        self.assertNotIn('review', out.getvalue())
+        self.assertFalse(any('\uac00' <= c <= '\ud7a3' for c in out.getvalue()))
+        verbose = m.aggregate(logs, START, END, NOW, verbose=True)
+        self.assertEqual([r['scope'] for r in verbose['breakdown']], ['user', 'subagent'])
+        self.assertEqual(verbose['totals']['total_tokens'],
+                         sum(r['totals']['total_tokens'] for r in verbose['breakdown']))
+        verbose.update(month='2026-09', timezone='Asia/Seoul', as_of=NOW.isoformat(), scope='combined')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            m.display(verbose)
+        self.assertEqual(out.getvalue().count('Total tokens'), 3)
+        self.assertEqual(out.getvalue().count('[Conversations + subagents]'), 1)
+        self.assertEqual(out.getvalue().count('[Conversations]'), 1)
+        self.assertEqual(out.getvalue().count('[Subagents]'), 1)
+
+    def test_cache_corruption_falls_back(self):
+        self.cache.mkdir()
+        (self.cache / 'index-v1.sqlite3').write_text('corrupt')
+        logs, diag, _ = self.read()
+        self.assertEqual(diag['cache_unavailable'], 1)
+        self.assertEqual(m.aggregate(logs, START, END, NOW)['totals']['total_tokens'], 110)
+
+    def test_legacy_month_boundary_reset_and_fork(self):
+        self.file.write_text(
+            meta('a') + context('t', 'alpha') +
+            row('event_msg', {'type': 'token_count', 'info': {
+                'total_token_usage': m.values({'input_tokens': 100}),
+                'last_token_usage': m.values({'input_tokens': 100})}}, '2026-08-31T14:59:59Z') +
+            row('event_msg', {'type': 'token_count', 'info': {
+                'total_token_usage': m.values({'input_tokens': 300}),
+                'last_token_usage': m.values({'input_tokens': 200})}}, '2026-08-31T15:00:01Z') +
+            row('event_msg', {'type': 'token_count', 'info': {
+                'total_token_usage': m.values({'input_tokens': 10}),
+                'last_token_usage': m.values({'input_tokens': 10})}}))
+        sub = self.base / 'fork.jsonl'
+        sub.write_text(row('session_meta', {
+            'id': 's', 'timestamp': '2026-09-01T00:00:00Z',
+            'source': {'subagent': {'thread_spawn': {}}},
+            'forked_from_id': 'a', 'subagent_history_start_ordinal': 2}) +
+            context('parent', 'unused') + response('a', 'parent', 'inherited') +
+            context('child', 'beta') + response('s', 'child', 'new', 200))
+        logs = self.assert_full_matches([self.file, sub])[0]
+        report = m.aggregate(logs, START, END, NOW)
+        self.assertEqual(report['totals']['total_tokens'], 420)
+        self.assertEqual(report['sessions']['active_sessions'], 2)
+        self.assertNotIn('unused', [r['model'] for r in report['models']])
+
+    def test_calendar_periods(self):
+        now = m.dt.datetime(2026, 9, 15, 12, tzinfo=m.ZoneInfo('Asia/Seoul'))
+        kind, start, end, _ = m.period_bounds(now, day='today')
+        self.assertEqual(kind, 'day')
+        self.assertEqual(start.isoformat(), '2026-09-15T00:00:00+09:00')
+        self.assertEqual(end.isoformat(), '2026-09-16T00:00:00+09:00')
+        _, start, end, _ = m.period_bounds(now, week='today')
+        self.assertEqual((start.date().isoformat(), end.date().isoformat()), ('2026-09-14', '2026-09-21'))
+        _, start, end, _ = m.period_bounds(now, week='2027-01-03')
+        self.assertEqual((start.date().isoformat(), end.date().isoformat()), ('2026-12-28', '2027-01-04'))
+        _, start, end, _ = m.period_bounds(now, month='2024-02')
+        self.assertEqual((end-start).days, 29)
+        self.assertEqual(m.period_bounds(now)[1].date().isoformat(), '2026-09-01')
+        eastern = now.astimezone(m.ZoneInfo('America/New_York'))
+        _, start, end, _ = m.period_bounds(eastern, day='2026-03-08')
+        self.assertEqual(end.timestamp()-start.timestamp(), 23*3600)
+        for bad in ['2026-02-30', '2026-9-01', 'bad']:
+            with self.assertRaises(ValueError):
+                m.period_bounds(now, day=bad)
+
+    def test_daily_weekly_boundaries_and_combination(self):
+        now = m.dt.datetime(2026, 9, 20, 23, tzinfo=m.ZoneInfo('Asia/Seoul'))
+        text = meta('a') + context('t', 'alpha')
+        for i, stamp in enumerate(['2026-09-13T14:59:59Z', '2026-09-13T15:00:00Z',
+                                   '2026-09-14T14:59:59Z', '2026-09-14T15:00:00Z',
+                                   '2026-09-20T15:00:00Z']):
+            text += response('a', 't', str(i)).replace('2026-09-01T00:00:00Z', stamp)
+        self.file.write_text(text)
+        logs = self.read()[0]
+        _, start, end, _ = m.period_bounds(now, day='2026-09-14')
+        daily = m.aggregate(logs, start, end, now)
+        self.assertEqual(daily['totals']['total_tokens'], 220)
+        self.assertEqual(daily['sessions']['new_sessions'], 0)
+        _, start, end, _ = m.period_bounds(now, week='2026-09-15')
+        weekly = m.aggregate(logs, start, end, now, verbose=True)
+        self.assertEqual(weekly['totals']['total_tokens'], 330)
+        summed = 0
+        for i in range(7):
+            a = start + m.dt.timedelta(days=i)
+            summed += m.aggregate(logs, a, a+m.dt.timedelta(days=1), now)['totals']['total_tokens']
+        self.assertEqual(summed, weekly['totals']['total_tokens'])
+
+    def test_period_cli_validation(self):
+        for args in [('--day', '--week'), ('--month', '2026-09', '--day'), ('--day', '2026-02-30')]:
+            result = subprocess.run([sys.executable, str(BASE/'codex_usage.py'), *args],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2, result.stderr)
+        for flag in ('--day', '--daily', '--week', '--weekly'):
+            root = self.base/'root'
+            sessions = root/'sessions'
+            sessions.mkdir(parents=True, exist_ok=True)
+            (sessions/'test.jsonl').write_bytes(self.file.read_bytes())
+            result = subprocess.run([sys.executable, str(BASE/'codex_usage.py'), flag,
+                                     '2026-09-01', '--root', str(root), '--json', '--no-cache'],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            data = json.loads(result.stdout)
+            self.assertEqual(data['period'], 'day' if flag in ('--day', '--daily') else 'week')
+            self.assertIn('period_end_exclusive', data)
+
+
+if __name__ == '__main__':
+    unittest.main()
