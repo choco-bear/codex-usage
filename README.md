@@ -1,15 +1,15 @@
 # codex-usage
 
-A local, account-independent Codex usage report for Linux and WSL. Shows tokens
+A local, account-independent Codex usage report for Ubuntu. Shows tokens
 and unique session counts by model. English output, no network calls, no API key,
 no third-party Python packages.
 
 ## Requirements
 
-- Linux or WSL, Python 3.9+, Git, and system timezone data (`tzdata`).
+- Ubuntu with Python 3.9+, Git, and system timezone data (`tzdata`).
 - Retained Codex JSONL session logs. The tool cannot recover deleted logs.
 
-On Ubuntu/WSL, install missing prerequisites with:
+Install missing prerequisites with:
 
 ```bash
 sudo apt update
@@ -74,19 +74,15 @@ only records up to the start of the command; JSON exposes an exclusive period en
 
 ## Log locations
 
-By default, the tool combines existing directories at:
+On Ubuntu, the standard log locations are `~/.codex` and `$CODEX_HOME` (if set).
+The tool combines existing roots and reads `sessions/` and `archived_sessions/`
+below each root.
 
-- `~/.codex` inside Linux/WSL;
-- `$CODEX_HOME`, if set;
-- `/mnt/c/Users/*/.codex` for readable Windows profiles on the usual WSL C: mount.
-
-It reads `sessions/` and `archived_sessions/` below each root. Windows usernames
-are discovered rather than hardcoded. This may include multiple readable Windows
-profiles. For a specific profile, a different mount, or a custom location, pass
-one or more explicit roots. Explicit roots replace automatic discovery:
+For custom locations or an explicit set of directories, pass one or more
+`--root` options. Explicit roots replace automatic discovery:
 
 ```bash
-codex-usage --root "$HOME/.codex" --root /mnt/c/Users/YOUR_NAME/.codex
+codex-usage --root "$HOME/.codex" --root /path/to/another/.codex
 ```
 
 ## What the numbers mean
@@ -118,7 +114,7 @@ it is not part of this repository.
 
 Unchanged files are reused; appended files are read from their previous boundary.
 An initial scan takes longer than subsequent runs. Runtime depends on log size
-and filesystem speed. Keep the cache on the Linux filesystem for WSL performance.
+and filesystem speed. Keep the cache on a fast local filesystem for best performance.
 
 ```bash
 codex-usage --rebuild-cache            # Force a full scan and replace cached entries
