@@ -129,6 +129,30 @@ log while also appending to it, use `--rebuild-cache` to ensure a fresh scan.
 
 ## Update
 
+From any directory:
+
+```bash
+codex-usage --update
+codex-usage --version
+```
+
+The installer remembers the clone location and installation prefix in
+`~/.local/share/codex-usage/installation.json`. `--update` pulls the current
+branch's configured upstream with `git pull --ff-only`, then reinstalls using
+the same prefix. With no remote configured, it reinstalls the local checkout.
+It does not choose or create a remote automatically.
+
+Uncommitted changes, a detached HEAD, or a remote without a tracking branch stop
+the update with an explanation. Diverged histories and failed pulls stop before
+installation; no reset or automatic merge is performed. Commit/stash edits first,
+or install local edits directly with `python3 install.py`. `--version` reports the
+installed commit, with `-dirty` if local changes were present when installed.
+
+If the clone was moved, run `python3 install.py` in its new location to refresh
+the remembered path. The installed command itself keeps working after a move.
+
+The manual update procedure is also available:
+
 ```bash
 cd ~/MyArchive/codex-usage
 git pull --ff-only
@@ -156,6 +180,7 @@ For the default installation:
 ```bash
 rm "$HOME/.local/bin/codex-usage"
 rm "$HOME/.local/share/codex-usage/codex-usage.py"
+rm "$HOME/.local/share/codex-usage/installation.json"
 rmdir "$HOME/.local/share/codex-usage"
 ```
 

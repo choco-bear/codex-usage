@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Install codex-usage for the current Linux/WSL user, without sudo or pip."""
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -20,6 +21,17 @@ def main():
     prefix = args.prefix.expanduser().absolute()
     source = Path(__file__).resolve().with_name('codex_usage.py')
     target = prefix / 'share/codex-usage/codex-usage.py'
+    repository = source.parent
+    revision = 'unknown (not a Git checkout)'
+    try:
+        revision = subprocess.run(['git', '-C', str(repository), 'rev-parse', '--short=12', 'HEAD'],
+                                  check=True, capture_output=True, text=True).stdout.strip()
+        dirty = subprocess.run(['git', '-C', str(repository), 'status', '--porcelain'],
+                               check=True, capture_output=True, text=True).stdout.strip()
+        if dirty:
+            revision += '-dirty'
+    except (OSError, subprocess.CalledProcessError):
+        pass
     command = prefix / 'bin/codex-usage'
     subprocess.run([sys.executable, str(source), '--help'], check=True,
                    stdout=subprocess.DEVNULL)
@@ -40,7 +52,16 @@ def main():
         link.symlink_to(target)
         os.replace(link, command)
     subprocess.run([str(command), '--help'], check=True, stdout=subprocess.DEVNULL)
+    metadata = {'repository': str(repository), 'prefix': str(prefix), 'revision': revision}
+    with tempfile.NamedTemporaryFile(mode='w', dir=target.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        json.dump(metadata, stream)
+    try:
+        os.replace(temporary, target.with_name('installation.json'))
+    finally:
+        temporary.unlink(missing_ok=True)
     print(f'Installed: {command}\nSource: {target}')
+    print(f'Version: {revision}')
     if str(command.parent) not in os.environ.get('PATH', '').split(os.pathsep):
         print(f'Add {command.parent} to PATH; see README.md.')
 

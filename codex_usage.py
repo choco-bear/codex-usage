@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 import unicodedata
@@ -467,9 +468,52 @@ def default_roots():
     return roots
 
 
+def installation_info():
+    path = Path(__file__).resolve().with_name('installation.json')
+    if not path.exists():
+        return None
+    return json.loads(path.read_text())
+
+
+def update_installation():
+    info = installation_info()
+    if not info:
+        raise ValueError('Installation information is missing. Run python3 install.py from your clone first.')
+    repository = Path(info['repository'])
+    if not (repository / 'install.py').is_file():
+        raise ValueError('The original clone was moved or removed. Run python3 install.py from its new location.')
+
+    def git(*args):
+        return subprocess.run(['git', '-C', str(repository), *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    if Path(git('rev-parse', '--show-toplevel')).resolve() != repository.resolve():
+        raise ValueError('The recorded source is not the root of a Git repository. Reinstall from your clone.')
+    if git('status', '--porcelain'):
+        raise ValueError('Source repository has uncommitted changes. Commit or stash them before --update; '
+                         'use python3 install.py to install local edits directly.')
+    branch = git('branch', '--show-current')
+    if not branch:
+        raise ValueError('Source repository has a detached HEAD. Check out a branch before --update.')
+    if git('remote'):
+        upstream = subprocess.run(['git', '-C', str(repository), 'rev-parse',
+                                   '--abbrev-ref', '@{upstream}'], capture_output=True, text=True)
+        if upstream.returncode:
+            raise ValueError('This branch has no upstream. Configure its tracking branch before --update.')
+        print(f'Updating {repository} from {upstream.stdout.strip()}...', flush=True)
+        subprocess.run(['git', '-C', str(repository), 'pull', '--ff-only'], check=True)
+    else:
+        print('No Git remote configured; reinstalling the current local checkout.', flush=True)
+    subprocess.run([sys.executable, str(repository / 'install.py'), '--prefix', info['prefix']], check=True)
+    print('Update complete.')
+
+
 def main():
     started = time.perf_counter()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    management = parser.add_mutually_exclusive_group()
+    management.add_argument('--update', action='store_true', help='Pull the source branch (fast-forward only) and reinstall')
+    management.add_argument('--version', action='store_true', help='Show the installed Git revision')
     period = parser.add_mutually_exclusive_group()
     period.add_argument('--month', help='YYYY-MM (default when no period is specified: current month)')
     period.add_argument('--day', '--daily', nargs='?', const='today', metavar='YYYY-MM-DD',
@@ -487,6 +531,16 @@ def main():
     parser.add_argument('--rebuild-cache', action='store_true', help='Rebuild the index from all logs')
     parser.add_argument('--timings', action='store_true', help='Print elapsed time and cache statistics to stderr')
     args = parser.parse_args()
+    if args.update or args.version:
+        try:
+            if args.update:
+                update_installation()
+            else:
+                info = installation_info() or {}
+                print('codex-usage ' + info.get('revision', 'source checkout (not installed)'))
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+            parser.exit(1, f'Error: {exc}\n')
+        return
     try:
         zone = ZoneInfo(args.tz)
         as_of = dt.datetime.now(zone)
