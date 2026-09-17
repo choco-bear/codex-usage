@@ -18,11 +18,12 @@ sudo apt install python3 git tzdata
 
 ## Install from a clone
 
-Replace `<repository-url>` with the URL or local path of this Git repository:
+Choose any parent directory for your clone. Replace `<repository-url>` with the
+URL or local path of this Git repository:
 
 ```bash
-git clone <repository-url> ~/MyArchive/codex-usage
-cd ~/MyArchive/codex-usage
+git clone <repository-url> codex-usage
+cd codex-usage
 python3 install.py
 ```
 
@@ -151,10 +152,10 @@ installed commit, with `-dirty` if local changes were present when installed.
 If the clone was moved, run `python3 install.py` in its new location to refresh
 the remembered path. The installed command itself keeps working after a move.
 
-The manual update procedure is also available:
+For a manual update, change into your existing clone (wherever you placed it),
+then run:
 
 ```bash
-cd ~/MyArchive/codex-usage
 git pull --ff-only
 python3 install.py
 ```
