@@ -191,6 +191,32 @@ class UsageTests(unittest.TestCase):
                          models['gpt-6.2-sol']['estimated_pro_week_percent'])
         self.assertEqual(report['totals']['cache_hit_percent'], 50)
 
+    def test_model_sort_order(self):
+        sessions = self.base / 'sessions'
+        sessions.mkdir()
+        sol, luna, unpriced = 'gpt-6.2-sol', 'gpt-6-luna', 'unpriced'
+        log = meta('a')
+        for model, size in ((unpriced, 0), (luna, 400), (sol, 100)):
+            log += context(model, model) + response('a', model, model, size)
+        (sessions / 'models.jsonl').write_text(log)
+        command = [sys.executable, str(BASE / 'codex_usage.py'), '--root', str(self.base),
+                   '--day', '2026-09-01', '--verbose', '--no-cache']
+        for options, expected in (
+                ([], [sol, luna, unpriced]),
+                (['--sort', 'cost:asc'], [luna, sol, unpriced]),
+                (['--sort', 'total'], [luna, sol, unpriced]),
+                (['--sort', 'cache-hit'], [luna, sol, unpriced]),
+                (['--sort', 'cache-hit:asc,model:desc'], [sol, luna, unpriced]),
+                (['--sort', 'cache-hit:asc', '--sort', 'model:desc'], [sol, luna, unpriced])):
+            with self.subTest(options=options):
+                report = json.loads(subprocess.check_output(command + ['--json', *options], text=True))
+                for section in (report, report['breakdown'][0]):
+                    self.assertEqual([r['model'] for r in section['models']], expected)
+        output = subprocess.check_output(command + ['--sort', 'model:desc'], text=True)
+        table_models = [line.split()[0] for line in output.splitlines()
+                        if line.startswith((sol + ' ', luna + ' ', unpriced + ' '))]
+        self.assertEqual(table_models, [unpriced, sol, luna] * 2)
+
     def test_cache_corruption_falls_back(self):
         self.cache.mkdir()
         (self.cache / 'index-v1.sqlite3').write_text('corrupt')

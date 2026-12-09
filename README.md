@@ -73,6 +73,23 @@ codex-usage --timings                 # Runtime/cache statistics on stderr
 period option. The default timezone is `Asia/Seoul`. Current periods include
 only records up to the start of the command; JSON exposes an exclusive period end.
 
+### Sorting models
+
+By default, models appear in descending order of estimated cost (`Est. Pro week`).
+Use `--sort` with any of `cost`, `model`, `new`, `active`, `input`, `cached-input`,
+`cache-hit`, `output`, or `total`. Numeric columns default to highest first and
+model names default to alphabetical order. Append `:asc` or `:desc` to change direction.
+
+```bash
+codex-usage --sort total                 # Most total tokens first
+codex-usage --sort cache-hit:asc         # Lowest cache hit rate first
+codex-usage --sort active,cost           # Most active sessions first, then highest cost
+```
+
+Comma-separated keys and repeated `--sort` options are applied from left to right.
+Missing values sort last in either direction. Model names break any remaining ties
+alphabetically. The order applies to each model list in text, verbose, and JSON reports.
+
 ## Log locations
 
 On Ubuntu, the standard log locations are `~/.codex` and `$CODEX_HOME` (if set).

@@ -8,6 +8,7 @@ Examples:
   codex-usage --day 2026-09-14
   codex-usage --week
   codex-usage --week 2026-09-07 --verbose
+  codex-usage --sort cache-hit:asc,cost
   codex-usage --month 2026-08
   codex-usage --scope user --json
   codex-usage --root /path/to/.codex --month 2026-09
@@ -29,6 +30,18 @@ from zoneinfo import ZoneInfo
 
 FIELDS = ('input_tokens', 'cached_input_tokens', 'cache_write_input_tokens',
           'output_tokens', 'reasoning_output_tokens', 'total_tokens')
+SORT_FIELDS = {
+    'cost': 'estimated_pro_week_percent',
+    'model': 'model',
+    'new': 'new_sessions',
+    'active': 'active_sessions',
+    'input': 'input_tokens',
+    'cached-input': 'cached_input_tokens',
+    'cache-hit': 'cache_hit_percent',
+    'output': 'output_tokens',
+    'total': 'total_tokens',
+}
+DEFAULT_SORT = ((SORT_FIELDS['cost'], True),)
 # Standard short-context USD per million tokens (uncached input, cached input, output).
 MODEL_RATES = {
     'gpt-6.2-astra': (8, 0.40, 40),
@@ -278,14 +291,27 @@ def estimated_pro_week_percent(model, usage):
     return 100 * cost_usd / PRO_WEEK_REFERENCE_USD
 
 
-def summarize_models(rows):
+def parse_sort_keys(spec):
+    keys = []
+    for term in spec.split(','):
+        name, separator, direction = term.strip().partition(':')
+        if name not in SORT_FIELDS:
+            raise argparse.ArgumentTypeError(f"unknown sort key {name!r} (choose from {', '.join(SORT_FIELDS)})")
+        if separator and direction not in ('asc', 'desc'):
+            raise argparse.ArgumentTypeError(f"invalid direction {direction!r} for {name!r} (use asc or desc)")
+        descending = direction == 'desc' if separator else name != 'model'
+        keys.append((SORT_FIELDS[name], descending))
+    return keys
+
+
+def summarize_models(rows, sort_keys=DEFAULT_SORT):
     models = []
     for model, row in rows:
         usage = values(row['usage'])
         models.append({'model': model, 'new_sessions': len(row['new']), 'active_sessions': len(row['active']),
                        **usage, 'cache_hit_percent': cache_hit_percent(usage),
                        'estimated_pro_week_percent': estimated_pro_week_percent(model, usage)})
-    models.sort(key=lambda row: (-row['total_tokens'], row['model']))
+    models.sort(key=lambda row: row['model'])
     totals = {key: sum(row[key] for row in models) for key in FIELDS}
     totals['cache_hit_percent'] = cache_hit_percent(totals)
     estimates = [row['estimated_pro_week_percent'] for row in models]
@@ -294,10 +320,16 @@ def summarize_models(rows):
         totals['priced_models_pro_week_percent'] = sum(value for value in estimates if value is not None)
     else:
         totals['estimated_pro_week_percent'] = sum(estimates)
+    # Stable sorts preserve lower-priority keys and the final alphabetical tie-break.
+    for field, descending in reversed(sort_keys):
+        if descending:
+            models.sort(key=lambda row: (row[field] is not None, row[field]), reverse=True)
+        else:
+            models.sort(key=lambda row: (row[field] is None, row[field]))
     return models, totals
 
 
-def aggregate(logs, start, end, as_of, scope='combined', verbose=False):
+def aggregate(logs, start, end, as_of, scope='combined', verbose=False, sort_keys=DEFAULT_SORT):
     sessions = {}
     contexts = {}
     modern_turns = set()
@@ -409,7 +441,7 @@ def aggregate(logs, start, end, as_of, scope='combined', verbose=False):
         combined_rows[model]['usage'].update(row['usage'])
         combined_rows[model]['active'].update(row['active'])
         combined_rows[model]['new'].update(row['new'])
-    output, totals = summarize_models(combined_rows.items())
+    output, totals = summarize_models(combined_rows.items(), sort_keys)
     summary = {'new_sessions': len(set().union(*new_by_kind.values())),
                'active_sessions': len(set().union(*active_by_kind.values()))}
     result = {'sessions': summary, 'models': output, 'totals': totals,
@@ -418,8 +450,8 @@ def aggregate(logs, start, end, as_of, scope='combined', verbose=False):
     if verbose and len(included) > 1:
         result['breakdown'] = []
         for kind in included:
-            models, totals = summarize_models(
-                (model, row) for (row_kind, model), row in rows.items() if row_kind == kind)
+            kind_rows = ((model, row) for (row_kind, model), row in rows.items() if row_kind == kind)
+            models, totals = summarize_models(kind_rows, sort_keys)
             result['breakdown'].append({
                 'scope': kind,
                 'sessions': {'new_sessions': len(new_by_kind[kind]),
@@ -591,6 +623,10 @@ def main():
     parser.add_argument('--root', action='append', help='Codex data directory; repeat to combine roots instead of auto-detection')
     parser.add_argument('--scope', choices=['combined', *KINDS, 'all'], default='combined',
                         help='Default: combined conversations + subagents. all also includes internal reviews')
+    parser.add_argument('--sort', type=parse_sort_keys, action='extend', metavar='KEY[:asc|desc][,...]',
+                        help=f"Sort by {', '.join(SORT_FIELDS)}. Default is cost:desc (estimated Pro week). "
+                             "Numeric keys default to desc and model to asc. List tie-breakers after a comma "
+                             "or repeat --sort.")
     parser.add_argument('--json', action='store_true', help='Output JSON')
     parser.add_argument('-v', '--verbose', action='store_true',
                         help='Show combined totals, conversations and subagents separately')
@@ -624,7 +660,7 @@ def main():
                      str(Path(os.environ.get('XDG_CACHE_HOME') or str(Path.home() / '.cache')) / 'codex-usage'))
     stats = collections.Counter()
     logs = read_logs(paths, diagnostics, None if args.no_cache else cache_dir, args.rebuild_cache, stats)
-    report = aggregate(logs, start, end, as_of, args.scope, args.verbose)
+    report = aggregate(logs, start, end, as_of, args.scope, args.verbose, args.sort or DEFAULT_SORT)
     report['diagnostics'].update(diagnostics)
     report.update(period=period_kind, period_label=period_label,
                   period_start=start.isoformat(), period_end_exclusive=end.isoformat(),
