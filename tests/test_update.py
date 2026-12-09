@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -25,7 +26,7 @@ class UpdateTests(unittest.TestCase):
                 shutil.copy2(source / name, repo / name)
             run('git', 'init', '-b', 'main')
             run('git', 'add', '.')
-            run('git', 'commit', '-m', 'initial')
+            run('git', 'commit', '-m', 'chore(test): initialize fixture')
             local_prefix = base / 'local-prefix'
             run(sys.executable, 'install.py', '--prefix', str(local_prefix))
             local_cmd = str(local_prefix / 'bin/codex-usage')
@@ -35,14 +36,31 @@ class UpdateTests(unittest.TestCase):
             prefix = base / 'prefix with spaces'
             run(sys.executable, 'install.py', '--prefix', str(prefix), cwd=clone)
             cmd = str(prefix / 'bin/codex-usage')
-            version1 = run(cmd, '--version').stdout
+            version1 = run(cmd, '--version').stdout.strip()
+            metadata_path = prefix/'share/codex-usage/installation.json'
+            metadata = json.loads(metadata_path.read_text())
+            # Older installations recorded only the Git revision alongside the update paths.
+            self.assertEqual(metadata.pop('version'), version1.split()[1])
+            metadata_path.write_text(json.dumps(metadata))
             (repo / 'codex_usage.py').write_text((repo / 'codex_usage.py').read_text() + '\n# update test\n')
             run('git', 'add', '.')
-            run('git', 'commit', '-m', 'next version')
+            run('git', 'commit', '-m', 'chore(test): update fixture script')
             self.assertIn('Update complete', run(cmd, '--update').stdout)
-            self.assertNotEqual(run(cmd, '--version').stdout, version1)
+            self.assertEqual(run(cmd, '--version').stdout.strip(), version1)
             self.assertEqual((prefix/'share/codex-usage/codex-usage.py').read_bytes(), (repo/'codex_usage.py').read_bytes())
-            metadata = json.loads((prefix/'share/codex-usage/installation.json').read_text())
+            script = repo/'codex_usage.py'
+            next_major = int(version1.split(' v')[1].split('.')[0]) + 1
+            next_version = f'v{next_major}.0'
+            contents, count = re.subn(r'^VERSION = .+$', f'VERSION = {next_version!r}',
+                                      script.read_text(), flags=re.MULTILINE)
+            self.assertEqual(count, 1)
+            script.write_text(contents)
+            run('git', 'add', 'codex_usage.py')
+            run('git', 'commit', '-m', 'chore(release): bump fixture version')
+            run(cmd, '--update')
+            self.assertEqual(run(cmd, '--version').stdout.strip(), f'codex-usage {next_version}')
+            metadata = json.loads(metadata_path.read_text())
+            self.assertEqual(metadata['version'], next_version)
             self.assertEqual(metadata['prefix'], str(prefix))
             (clone/'local.txt').write_text('keep this edit')
             failed = run(cmd, '--update', check=False)

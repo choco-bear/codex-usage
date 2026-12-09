@@ -51,8 +51,9 @@ def main():
         link = Path(directory) / 'codex-usage'
         link.symlink_to(target)
         os.replace(link, command)
-    subprocess.run([str(command), '--help'], check=True, stdout=subprocess.DEVNULL)
-    metadata = {'repository': str(repository), 'prefix': str(prefix), 'revision': revision}
+    version_output = subprocess.check_output([str(command), '--version'], text=True)
+    version = version_output.strip().removeprefix('codex-usage ')
+    metadata = {'repository': str(repository), 'prefix': str(prefix), 'version': version, 'revision': revision}
     with tempfile.NamedTemporaryFile(mode='w', dir=target.parent, delete=False) as stream:
         temporary = Path(stream.name)
         json.dump(metadata, stream)
@@ -61,7 +62,7 @@ def main():
     finally:
         temporary.unlink(missing_ok=True)
     print(f'Installed: {command}\nSource: {target}')
-    print(f'Version: {revision}')
+    print(f'Version: {version}')
     if str(command.parent) not in os.environ.get('PATH', '').split(os.pathsep):
         print(f'Add {command.parent} to PATH; see README.md.')
 

@@ -182,8 +182,9 @@ It does not choose or create a remote automatically.
 Uncommitted changes, a detached HEAD, or a remote without a tracking branch stop
 the update with an explanation. Diverged histories and failed pulls stop before
 installation; no reset or automatic merge is performed. Commit/stash edits first,
-or install local edits directly with `python3 install.py`. `--version` reports the
-installed commit, with `-dirty` if local changes were present when installed.
+or install local edits directly with `python3 install.py`. `--version` prints the
+release number, for example `codex-usage v1.0`. The installer records the source
+commit separately in the `revision` field of `installation.json`.
 
 If the clone was moved, run `python3 install.py` in its new location to refresh
 the remembered path. The installed command itself keeps working after a move.
@@ -209,6 +210,10 @@ python3 -m unittest discover -s tests -v
 
 Tests use synthetic logs in temporary directories, including period boundaries,
 token accounting, caching, and installation. No real session logs are required.
+
+For a new release, set `VERSION` in `codex_usage.py` to the new number (for
+example, `v1.1`) and tag the release commit with the same name. Commits between
+releases keep the current version number.
 
 ## Uninstall
 

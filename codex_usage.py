@@ -28,6 +28,7 @@ import time
 import unicodedata
 from zoneinfo import ZoneInfo
 
+VERSION = 'v1.0'
 FIELDS = ('input_tokens', 'cached_input_tokens', 'cache_write_input_tokens',
           'output_tokens', 'reasoning_output_tokens', 'total_tokens')
 SORT_FIELDS = {
@@ -612,7 +613,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     management = parser.add_mutually_exclusive_group()
     management.add_argument('--update', action='store_true', help='Pull the source branch (fast-forward only) and reinstall')
-    management.add_argument('--version', action='store_true', help='Show the installed Git revision')
+    management.add_argument('--version', action='store_true', help='Show the release version')
     period = parser.add_mutually_exclusive_group()
     period.add_argument('--month', help='YYYY-MM (default when no period is specified: current month)')
     period.add_argument('--day', '--daily', nargs='?', const='today', metavar='YYYY-MM-DD',
@@ -634,13 +635,12 @@ def main():
     parser.add_argument('--rebuild-cache', action='store_true', help='Rebuild the index from all logs')
     parser.add_argument('--timings', action='store_true', help='Print elapsed time and cache statistics to stderr')
     args = parser.parse_args()
-    if args.update or args.version:
+    if args.version:
+        print(f'codex-usage {VERSION}')
+        return
+    if args.update:
         try:
-            if args.update:
-                update_installation()
-            else:
-                info = installation_info() or {}
-                print('codex-usage ' + info.get('revision', 'source checkout (not installed)'))
+            update_installation()
         except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
             parser.exit(1, f'Error: {exc}\n')
         return
