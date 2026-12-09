@@ -1,7 +1,8 @@
 # codex-usage
 
-A local, account-independent Codex usage report for Ubuntu. Shows tokens
-and unique session counts by model. English output, no network calls, no API key,
+A local, account-independent Codex usage report for Ubuntu. Shows tokens,
+session counts, cache hit rate, and estimated share of a Pro week by model.
+English output, no network calls, no API key,
 no third-party Python packages.
 
 ## Requirements
@@ -94,6 +95,13 @@ codex-usage --root "$HOME/.codex" --root /path/to/another/.codex
 - Reopening the same conversation in the UI does not count as a new session.
 - Total tokens are input plus output. Cached input is already part of input;
   reasoning tokens are already part of output. Do not add these twice.
+- **Cache hit** is the percentage of input tokens served from cache. Each total
+  uses the summed cached and input counts. It shows `N/A` when there is no input.
+- **Est. Pro week** compares the selected period's usage with one week on the
+  $200/month ChatGPT Pro plan. The report assumes a weekly API-equivalent value
+  of **$1,095**. This is an unofficial estimate. The default report compares the
+  current month to one week and can exceed 100%. Use `--week` for just the
+  current Monday–Sunday period.
 - By default, totals combine conversations and subagents and exclude automatic
   review/internal sessions. `--verbose` adds separate tables for selected categories.
 - Usage comes from retained local logs, not account billing or subscription quotas.
@@ -103,6 +111,21 @@ Per-response usage records are preferred; older logs use cumulative counter delt
 Duplicate response IDs and identifiable inherited fork history are excluded.
 Compressed logs and ambiguous older forks are reported as collection limitations.
 The parser depends on Codex's local log format; future format changes may require updates.
+
+The estimate prices uncached input (`input − cached input`), cached input, and
+output separately for each model, then divides their combined cost by $1,095
+and multiplies by 100. For example, 100 million cached GPT-6.2 Sol input
+tokens at $0.10 per million cost $10 in API terms, or **0.91%** of one Pro week.
+The built-in rates use Standard speed and short context as of December 9, 2026.
+Speed, long-context, and cache-write price adjustments are excluded.
+[OpenAI API pricing](https://developers.openai.com/api/docs/pricing)
+
+If a model with recorded usage has no built-in rate, the full estimate is
+`N/A` and the report identifies the missing rate. JSON uses
+`cache_hit_percent` and `estimated_pro_week_percent`, with `null` for
+unavailable values. A partial total includes `priced_models_pro_week_percent`.
+For the account's measured usage and reset time, see Settings → Usage in Codex.
+[OpenAI usage guidance](https://help.openai.com/en/articles/20001516-managing-usage-with-gpt-6-astra-in-work-and-codex)
 
 ## Cache and performance
 

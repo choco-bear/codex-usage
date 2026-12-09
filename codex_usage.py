@@ -29,6 +29,21 @@ from zoneinfo import ZoneInfo
 
 FIELDS = ('input_tokens', 'cached_input_tokens', 'cache_write_input_tokens',
           'output_tokens', 'reasoning_output_tokens', 'total_tokens')
+# Standard short-context USD per million tokens (uncached input, cached input, output).
+MODEL_RATES = {
+    'gpt-6.2-astra': (8, 0.40, 40),
+    'gpt-6.2-sol': (2, 0.10, 10),
+    'gpt-6.1-sol': (2, 0.10, 10),
+    'gpt-6.1-terra': (1, 0.05, 5),
+    'gpt-6-astra': (10, 1, 50),
+    'gpt-6-sol': (2, 0.20, 10),
+    'gpt-6-luna': (0.10, 0.01, 0.50),
+    'gpt-5.6-sol': (5, 0.50, 30),
+    'gpt-5.6-terra': (2, 0.20, 12),
+    'gpt-5.6-luna': (0.20, 0.02, 1.20),
+}
+# Assumed API-equivalent value of one week on the $200/month Pro plan.
+PRO_WEEK_REFERENCE_USD = 1_095
 KINDS = {'user': 'Conversations', 'subagent': 'Subagents', 'internal': 'Automatic reviews / internal'}
 HEADER = re.compile(rb'"type"\s*:\s*"(session_meta|turn_context|token_usage_record|event_msg)"')
 EVENT = re.compile(rb'"type"\s*:\s*"(token_count|task_started)"')
@@ -244,6 +259,44 @@ def read_logs(paths, diagnostics, cache_dir=None, rebuild=False, stats=None):
     return logs
 
 
+def cache_hit_percent(usage):
+    if usage['input_tokens']:
+        return 100 * usage['cached_input_tokens'] / usage['input_tokens']
+    return None
+
+
+def estimated_pro_week_percent(model, usage):
+    if not any(usage.values()):
+        return 0.0
+    if model not in MODEL_RATES:
+        return None
+    input_rate, cached_rate, output_rate = MODEL_RATES[model]
+    cached = usage['cached_input_tokens']
+    fresh = usage['input_tokens'] - cached
+    cost_usd = (fresh * input_rate + cached * cached_rate
+                + usage['output_tokens'] * output_rate) / 1_000_000
+    return 100 * cost_usd / PRO_WEEK_REFERENCE_USD
+
+
+def summarize_models(rows):
+    models = []
+    for model, row in rows:
+        usage = values(row['usage'])
+        models.append({'model': model, 'new_sessions': len(row['new']), 'active_sessions': len(row['active']),
+                       **usage, 'cache_hit_percent': cache_hit_percent(usage),
+                       'estimated_pro_week_percent': estimated_pro_week_percent(model, usage)})
+    models.sort(key=lambda row: (-row['total_tokens'], row['model']))
+    totals = {key: sum(row[key] for row in models) for key in FIELDS}
+    totals['cache_hit_percent'] = cache_hit_percent(totals)
+    estimates = [row['estimated_pro_week_percent'] for row in models]
+    if None in estimates:
+        totals['estimated_pro_week_percent'] = None
+        totals['priced_models_pro_week_percent'] = sum(value for value in estimates if value is not None)
+    else:
+        totals['estimated_pro_week_percent'] = sum(estimates)
+    return models, totals
+
+
 def aggregate(logs, start, end, as_of, scope='combined', verbose=False):
     sessions = {}
     contexts = {}
@@ -356,28 +409,22 @@ def aggregate(logs, start, end, as_of, scope='combined', verbose=False):
         combined_rows[model]['usage'].update(row['usage'])
         combined_rows[model]['active'].update(row['active'])
         combined_rows[model]['new'].update(row['new'])
-    output = []
-    for model, row in sorted(combined_rows.items(), key=lambda r: (-r[1]['usage']['total_tokens'], r[0])):
-        output.append({'model': model, 'new_sessions': len(row['new']),
-                       'active_sessions': len(row['active']), **values(row['usage'])})
+    output, totals = summarize_models(combined_rows.items())
     summary = {'new_sessions': len(set().union(*new_by_kind.values())),
                'active_sessions': len(set().union(*active_by_kind.values()))}
-    totals = {key: sum(row[key] for row in output) for key in FIELDS}
     result = {'sessions': summary, 'models': output, 'totals': totals,
+              'pro_week_reference_usd': PRO_WEEK_REFERENCE_USD,
               'record_methods': dict(methods), 'diagnostics': dict(diagnostics)}
     if verbose and len(included) > 1:
         result['breakdown'] = []
         for kind in included:
-            models = [{'model': model, 'new_sessions': len(row['new']),
-                       'active_sessions': len(row['active']), **values(row['usage'])}
-                      for (row_kind, model), row in rows.items() if row_kind == kind]
-            models.sort(key=lambda row: (-row['total_tokens'], row['model']))
+            models, totals = summarize_models(
+                (model, row) for (row_kind, model), row in rows.items() if row_kind == kind)
             result['breakdown'].append({
                 'scope': kind,
                 'sessions': {'new_sessions': len(new_by_kind[kind]),
                              'active_sessions': len(active_by_kind[kind])},
-                'models': models,
-                'totals': {key: sum(row[key] for row in models) for key in FIELDS}})
+                'models': models, 'totals': totals})
     return result
 
 
@@ -398,6 +445,14 @@ def table(headers, rows):
             print('  '.join('─' * size for size in sizes))
 
 
+def format_percent(value):
+    if value is None:
+        return 'N/A'
+    if 0 < value < 0.01:
+        return '<0.01%'
+    return f'{value:.2f}%'
+
+
 def display(report):
     labels = {'combined': 'Conversations + subagents', 'all': 'All sessions, including internal reviews', **KINDS}
     label = report.get('period_label', report.get('month', ''))
@@ -407,15 +462,27 @@ def display(report):
         print(f"\n[{labels[section['scope']]}]")
         count = section['sessions']
         print(f"Sessions: {count['new_sessions']} created / {count['active_sessions']} active in this period\n")
-        headers = ['Model', 'New', 'Active', 'Input', 'Cached input', 'Output', 'Total tokens']
+        headers = ['Model', 'New', 'Active', 'Input', 'Cached input', 'Cache hit', 'Output', 'Total tokens',
+                   'Est. Pro week']
         rows = [[row['model'], row['new_sessions'], row['active_sessions'],
-                 *(f"{row[key]:,}" for key in ('input_tokens', 'cached_input_tokens', 'output_tokens', 'total_tokens'))]
+                 f"{row['input_tokens']:,}", f"{row['cached_input_tokens']:,}",
+                 format_percent(row['cache_hit_percent']), f"{row['output_tokens']:,}",
+                 f"{row['total_tokens']:,}", format_percent(row['estimated_pro_week_percent'])]
                 for row in section['models']]
         table(headers, rows)
         totals = section['totals']
         print(f"\nTotal: {totals['total_tokens']:,} tokens"
               f"  (input {totals['input_tokens']:,} + output {totals['output_tokens']:,})")
         print(f"Reasoning tokens within output: {totals['reasoning_output_tokens']:,}")
+        estimate = format_percent(totals['estimated_pro_week_percent'])
+        if totals['estimated_pro_week_percent'] is None:
+            unpriced = ', '.join(row['model'] for row in section['models']
+                                if row['estimated_pro_week_percent'] is None)
+            subtotal = format_percent(totals['priced_models_pro_week_percent'])
+            estimate += f' ({subtotal} for priced models, missing rates for {unpriced})'
+        print(f"Cache hit {format_percent(totals['cache_hit_percent'])}  |  Est. Pro week {estimate}")
+    print("\nEst. Pro week compares the selected period with one week on the $200/month Pro plan.")
+    print(f"The estimate assumes ${report['pro_week_reference_usd']:,} per week at Standard short-context API rates.")
     print('\nNew: unique sessions by their first model. Active: unique sessions used in this period.')
     print('Model changes can place one session in multiple Active rows. Reopening a session is not counted.')
     print('Cached tokens are included in input; reasoning is included in output. Retained local logs only.')

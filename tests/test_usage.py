@@ -145,6 +145,52 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(out.getvalue().count('[Conversations]'), 1)
         self.assertEqual(out.getvalue().count('[Subagents]'), 1)
 
+    def test_cache_and_pro_percentages_by_model_and_scope(self):
+        sessions = self.base / 'sessions'
+        sessions.mkdir()
+        sol_usage = {'input_tokens': 9_000_000, 'cached_input_tokens': 6_000_000,
+                     'output_tokens': 1_000_000, 'reasoning_output_tokens': 750_000}
+        (sessions / 'conversation.jsonl').write_text(
+            meta('a') + context('t', 'gpt-6.2-sol') + row('token_usage_record', {
+                'thread_id': 'a', 'turn_id': 't', 'response_id': 'r1', 'usage': sol_usage}))
+        luna_usage = {'input_tokens': 1_000_000, 'cached_input_tokens': 1_000_000}
+        (sessions / 'subagent.jsonl').write_text(
+            meta('s', {'subagent': {'thread_spawn': {}}}) + context('st', 'gpt-6-luna') +
+            row('token_usage_record', {
+                'thread_id': 's', 'turn_id': 'st', 'response_id': 'r2', 'usage': luna_usage}))
+        (sessions / 'idle.jsonl').write_text(meta('idle'))
+        command = [sys.executable, str(BASE / 'codex_usage.py'), '--root', str(self.base),
+                   '--day', '2026-09-01', '--verbose', '--no-cache']
+        report = json.loads(subprocess.check_output(command + ['--json'], text=True))
+        models = {item['model']: item for item in report['models']}
+        sections = {item['scope']: item for item in report['breakdown']}
+        # Sol costs $6 in fresh input, $0.60 in cache hits, and $10 in output.
+        for metrics in (models['gpt-6.2-sol'], sections['user']['totals']):
+            self.assertAlmostEqual(metrics['cache_hit_percent'], 100 * 6 / 9)
+            self.assertAlmostEqual(metrics['estimated_pro_week_percent'], 100 * 16.60 / 1095)
+        for metrics in (models['gpt-6-luna'], sections['subagent']['models'][0],
+                        sections['subagent']['totals']):
+            self.assertEqual(metrics['cache_hit_percent'], 100)
+            self.assertAlmostEqual(metrics['estimated_pro_week_percent'], 100 * 0.01 / 1095)
+        self.assertIsNone(models['unknown']['cache_hit_percent'])
+        self.assertEqual(report['totals']['cache_hit_percent'], 70)
+        self.assertAlmostEqual(report['totals']['estimated_pro_week_percent'], 100 * 16.61 / 1095)
+        output = subprocess.check_output(command, text=True)
+        self.assertIn('Cache hit 70.00%', output)
+        self.assertIn('Est. Pro week 1.52%', output)
+
+    def test_unpriced_usage_leaves_full_estimate_unavailable(self):
+        with self.file.open('a') as stream:
+            stream.write(context('t2', 'gpt-6.2-sol') + response('a', 't2', 'r2', 200))
+        report = m.aggregate(self.read()[0], START, END, NOW)
+        models = {item['model']: item for item in report['models']}
+        self.assertIsNone(models['alpha']['estimated_pro_week_percent'])
+        self.assertGreater(models['gpt-6.2-sol']['estimated_pro_week_percent'], 0)
+        self.assertIsNone(report['totals']['estimated_pro_week_percent'])
+        self.assertEqual(report['totals']['priced_models_pro_week_percent'],
+                         models['gpt-6.2-sol']['estimated_pro_week_percent'])
+        self.assertEqual(report['totals']['cache_hit_percent'], 50)
+
     def test_cache_corruption_falls_back(self):
         self.cache.mkdir()
         (self.cache / 'index-v1.sqlite3').write_text('corrupt')
