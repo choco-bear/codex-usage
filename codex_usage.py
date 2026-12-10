@@ -31,7 +31,7 @@ import time
 import unicodedata
 from zoneinfo import ZoneInfo
 
-VERSION = 'v1.0'
+VERSION = 'v1.1'
 CACHE_RECORD_VERSION = 2
 FIELDS = ('input_tokens', 'cached_input_tokens', 'cache_write_input_tokens',
           'output_tokens', 'reasoning_output_tokens', 'total_tokens')
