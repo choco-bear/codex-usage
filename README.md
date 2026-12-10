@@ -64,6 +64,7 @@ codex-usage --week                    # This week, Monday through Sunday
 codex-usage --week 2026-09-07 -v       # Week containing this date
 codex-usage --month 2026-08            # A specific month
 codex-usage --week --scope user       # Options can be combined
+codex-usage --week --project .        # This week for the current directory
 codex-usage --day --json              # Machine-readable report
 codex-usage --tz America/New_York     # Change calendar boundaries
 codex-usage --timings                 # Runtime/cache statistics on stderr
@@ -72,6 +73,17 @@ codex-usage --timings                 # Runtime/cache statistics on stderr
 `--daily` and `--weekly` are aliases for `--day` and `--week`. Choose only one
 period option. The default timezone is `Asia/Seoul`. Current periods include
 only records up to the start of the command; JSON exposes an exclusive period end.
+
+### Filtering by project
+
+Use `--project PATH` to include sessions whose recorded starting directory is
+`PATH` or one of its subdirectories. Relative paths are interpreted from the
+current directory. Sessions without a recorded working directory are excluded
+when the filter is active.
+
+Windows drive paths such as `C:\Users\me\my-project` also match their WSL
+counterparts, such as `/mnt/c/Users/me/my-project`. The text report displays the
+filter path, and JSON includes it in the `project` field when the filter is active.
 
 ### Sorting models
 
@@ -149,8 +161,9 @@ For the account's measured usage and reset time, see Settings → Usage in Codex
 Sanitized metadata/counters are cached in
 `${XDG_CACHE_HOME:-~/.cache}/codex-usage/index-v1.sqlite3` by default.
 `CODEX_USAGE_CACHE_DIR` overrides the cache directory. Prompts and tool output are
-not stored in this cache. The cache contains local paths and session identifiers;
-it is not part of this repository.
+not stored in this cache. The cache contains local paths, recorded working
+directories, and session identifiers. It is not part of this repository.
+Older cache entries are refreshed automatically to pick up working directories.
 
 Unchanged files are reused; appended files are read from their previous boundary.
 An initial scan takes longer than subsequent runs. Runtime depends on log size

@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -30,8 +31,11 @@ def row(kind, payload, when='2026-09-01T00:00:00Z'):
     return json.dumps({'timestamp': when, 'type': kind, 'payload': payload}) + '\n'
 
 
-def meta(tid, source='vscode'):
-    return row('session_meta', {'id': tid, 'timestamp': '2026-09-01T00:00:00Z', 'source': source})
+def meta(tid, source='vscode', *, cwd=None):
+    payload = {'id': tid, 'timestamp': '2026-09-01T00:00:00Z', 'source': source}
+    if cwd is not None:
+        payload['cwd'] = cwd
+    return row('session_meta', payload)
 
 
 def context(turn, model):
@@ -216,6 +220,71 @@ class UsageTests(unittest.TestCase):
         table_models = [line.split()[0] for line in output.splitlines()
                         if line.startswith((sol + ' ', luna + ' ', unpriced + ' '))]
         self.assertEqual(table_models, [unpriced, sol, luna] * 2)
+
+    def test_project_filter_applies_to_reports(self):
+        sessions = self.base / 'sessions'
+        sessions.mkdir()
+        project = self.base / 'project'
+        sources = [
+            ('project-root', str(project), 'vscode'),
+            ('project-child', str(project / 'src'), {'subagent': {'thread_spawn': {}}}),
+            ('prefix-sibling', str(self.base / 'project-other'), 'vscode'),
+            ('unknown-cwd', None, 'vscode'),
+            ('windows-project', r'C:\Work\Project\src', 'vscode'),
+        ]
+        for tid, cwd, source in sources:
+            (sessions / f'{tid}.jsonl').write_text(
+                meta(tid, source, cwd=cwd) + context(tid, tid) + response(tid, tid, tid))
+        command = [sys.executable, str(BASE / 'codex_usage.py'), '--root', str(self.base),
+                   '--day', '2026-09-01', '--no-cache']
+        full = json.loads(subprocess.check_output(command + ['--json'], text=True))
+        self.assertEqual(full['totals']['total_tokens'], 550)
+        self.assertNotIn('project', full)
+
+        project_command = command + ['--project', 'project']
+        report = json.loads(subprocess.check_output(project_command + ['--json'], text=True, cwd=self.base))
+        self.assertEqual(report['project'], str(project))
+        self.assertEqual(report['sessions'], {'new_sessions': 2, 'active_sessions': 2})
+        self.assertEqual(report['totals']['total_tokens'], 220)
+        scoped = json.loads(subprocess.check_output(
+            project_command + ['--scope', 'subagent', '--json'], text=True, cwd=self.base))
+        self.assertEqual([model['model'] for model in scoped['models']], ['project-child'])
+        output = subprocess.check_output(project_command, text=True, cwd=self.base)
+        self.assertIn(f'Project: {project}', output)
+        self.assertIn('Total: 220 tokens', output)
+
+        for windows_project in (r'c:\work\project', '/mnt/c/Work/Project'):
+            with self.subTest(project=windows_project):
+                report = json.loads(subprocess.check_output(
+                    command + ['--project', windows_project, '--json'], text=True))
+                self.assertEqual([model['model'] for model in report['models']], ['windows-project'])
+
+    def test_project_filter_refreshes_old_cache(self):
+        sessions = self.base / 'sessions'
+        sessions.mkdir()
+        project = str(self.base / 'project')
+        (sessions / 'project.jsonl').write_text(
+            meta('a', cwd=project) + context('t', 'alpha') + response('a', 't', 'r1'))
+        env = {**os.environ, 'CODEX_USAGE_CACHE_DIR': str(self.cache)}
+        command = [sys.executable, str(BASE / 'codex_usage.py'), '--root', str(self.base),
+                   '--day', '2026-09-01', '--json']
+        subprocess.run(command, env=env, check=True, capture_output=True)
+        with contextlib.closing(sqlite3.connect(self.cache / 'index-v1.sqlite3')) as cache, cache:
+            [(path, data)] = cache.execute('SELECT path, data FROM files')
+            entry = json.loads(data)
+            entry.pop('record_version', None)
+            for kind, _, payload, _ in entry['records']:
+                if kind == 'session_meta':
+                    del payload['cwd']
+            cache.execute('UPDATE files SET data = ? WHERE path = ?', (json.dumps(entry), path))
+
+        filtered_command = command + ['--project', project, '--timings']
+        for options, timings in (([], '1 fully read'), ([], '1 cached'), (['--no-cache'], '1 fully read')):
+            result = subprocess.run(filtered_command + options, env=env, check=True, capture_output=True, text=True)
+            self.assertIn(timings, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report['totals']['total_tokens'], 110)
+            self.assertEqual(report['sessions'], {'new_sessions': 1, 'active_sessions': 1})
 
     def test_cache_corruption_falls_back(self):
         self.cache.mkdir()

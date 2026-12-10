@@ -11,6 +11,7 @@ Examples:
   codex-usage --sort cache-hit:asc,cost
   codex-usage --month 2026-08
   codex-usage --scope user --json
+  codex-usage --project . --week
   codex-usage --root /path/to/.codex --month 2026-09
 """
 import argparse
@@ -18,8 +19,10 @@ import collections
 import datetime as dt
 import hashlib
 import json
+import ntpath
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import posixpath
 import re
 import sqlite3
 import subprocess
@@ -29,6 +32,7 @@ import unicodedata
 from zoneinfo import ZoneInfo
 
 VERSION = 'v1.0'
+CACHE_RECORD_VERSION = 2
 FIELDS = ('input_tokens', 'cached_input_tokens', 'cache_write_input_tokens',
           'output_tokens', 'reasoning_output_tokens', 'total_tokens')
 SORT_FIELDS = {
@@ -89,6 +93,37 @@ def session_kind(meta):
     return 'user'
 
 
+def absolute_project_path(value):
+    """Normalize a recorded path without requiring the directory to exist."""
+    if not isinstance(value, str) or not value or '\0' in value:
+        return None
+    if not value.startswith('/'):
+        path = PureWindowsPath(ntpath.normpath(value))
+        return path if path.is_absolute() else None
+    return PurePosixPath(posixpath.normpath(value))
+
+
+def project_match_path(path):
+    """Compare Windows drive paths in their WSL mount location."""
+    if isinstance(path, PureWindowsPath) and re.fullmatch(r'[A-Za-z]:', path.drive):
+        path = PurePosixPath('/mnt', path.drive[0].lower(), *path.parts[1:])
+    if isinstance(path, PurePosixPath) and re.match(r'^/mnt/[a-z](?:/|$)', str(path)):
+        return PurePosixPath(str(path).lower())
+    return path
+
+
+def parse_project_path(value):
+    if not value or '\0' in value:
+        raise argparse.ArgumentTypeError('invalid project path')
+    path = absolute_project_path(value)
+    if path is not None:
+        return path
+    try:
+        return absolute_project_path(str(Path(value).expanduser().absolute()))
+    except RuntimeError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def discover(roots):
     found = set()
     unsupported = 0
@@ -135,7 +170,7 @@ def read_records(stream, limit, offset=0, line_number=0):
         if not isinstance(payload, dict):
             continue
         if kind == 'session_meta':
-            allowed = ('id', 'timestamp', 'source', 'thread_source',
+            allowed = ('id', 'timestamp', 'cwd', 'source', 'thread_source',
                        'forked_from_id', 'subagent_history_start_ordinal')
             payload = {k: payload[k] for k in allowed if k in payload}
         elif kind == 'turn_context':
@@ -213,7 +248,8 @@ def read_logs(paths, diagnostics, cache_dir=None, rebuild=False, stats=None):
                 if key in cached:
                     try:
                         candidate = json.loads(cached[key])
-                        if (candidate.get('signature') and isinstance(candidate.get('records'), list)
+                        if (candidate.get('record_version') == CACHE_RECORD_VERSION
+                                and candidate.get('signature') and isinstance(candidate.get('records'), list)
                                 and isinstance(candidate.get('offset'), int)
                                 and isinstance(candidate.get('lines'), int)
                                 and isinstance(candidate.get('errors'), int)
@@ -237,7 +273,8 @@ def read_logs(paths, diagnostics, cache_dir=None, rebuild=False, stats=None):
                         if append:
                             records = entry['records'] + records
                             errors += entry['errors']
-                        entry = {'signature': file_signature(stat), 'offset': consumed,
+                        entry = {'record_version': CACHE_RECORD_VERSION,
+                                 'signature': file_signature(stat), 'offset': consumed,
                                  'lines': lines, 'errors': errors, 'records': records,
                                  'fingerprint': fingerprint(stream, consumed)}
                         stats['appended_files' if append else 'full_reads'] += 1
@@ -330,7 +367,7 @@ def summarize_models(rows, sort_keys=DEFAULT_SORT):
     return models, totals
 
 
-def aggregate(logs, start, end, as_of, scope='combined', verbose=False, sort_keys=DEFAULT_SORT):
+def aggregate(logs, start, end, as_of, scope='combined', verbose=False, sort_keys=DEFAULT_SORT, *, project=None):
     sessions = {}
     contexts = {}
     modern_turns = set()
@@ -358,6 +395,12 @@ def aggregate(logs, start, end, as_of, scope='combined', verbose=False, sort_key
 
     included = ('user', 'subagent') if scope == 'combined' else tuple(KINDS) if scope == 'all' else (scope,)
     selected = {sid for sid, info in sessions.items() if info['kind'] in included}
+    if project is not None:
+        project = project_match_path(project)
+        project_sessions = {meta['id'] for meta, _ in logs
+                            if (cwd := absolute_project_path(meta.get('cwd'))) is not None
+                            and project_match_path(cwd).is_relative_to(project)}
+        selected.intersection_update(project_sessions)
     rows = collections.defaultdict(lambda: {'usage': collections.Counter(), 'active': set(), 'new': set()})
     active_by_kind = collections.defaultdict(set)
     new_by_kind = collections.defaultdict(set)
@@ -491,6 +534,8 @@ def display(report):
     label = report.get('period_label', report.get('month', ''))
     print(f"\nCodex local usage | {label} | {report['timezone']}")
     print(f"As of: {report['as_of']}")
+    if 'project' in report:
+        print(f"Project: {report['project']}")
     for section in [report, *report.get('breakdown', [])]:
         print(f"\n[{labels[section['scope']]}]")
         count = section['sessions']
@@ -622,6 +667,8 @@ def main():
                         help='Monday-Sunday week containing this date; omit the date for this week')
     parser.add_argument('--tz', default='Asia/Seoul', help='Period-boundary timezone (default: Asia/Seoul)')
     parser.add_argument('--root', action='append', help='Codex data directory; repeat to combine roots instead of auto-detection')
+    parser.add_argument('--project', type=parse_project_path, metavar='PATH',
+                        help='Include sessions started in this directory or its subdirectories')
     parser.add_argument('--scope', choices=['combined', *KINDS, 'all'], default='combined',
                         help='Default: combined conversations + subagents. all also includes internal reviews')
     parser.add_argument('--sort', type=parse_sort_keys, action='extend', metavar='KEY[:asc|desc][,...]',
@@ -660,12 +707,15 @@ def main():
                      str(Path(os.environ.get('XDG_CACHE_HOME') or str(Path.home() / '.cache')) / 'codex-usage'))
     stats = collections.Counter()
     logs = read_logs(paths, diagnostics, None if args.no_cache else cache_dir, args.rebuild_cache, stats)
-    report = aggregate(logs, start, end, as_of, args.scope, args.verbose, args.sort or DEFAULT_SORT)
+    report = aggregate(logs, start, end, as_of, args.scope, args.verbose, args.sort or DEFAULT_SORT,
+                       project=args.project)
     report['diagnostics'].update(diagnostics)
     report.update(period=period_kind, period_label=period_label,
                   period_start=start.isoformat(), period_end_exclusive=end.isoformat(),
                   timezone=args.tz, as_of=as_of.isoformat(timespec='seconds'),
                   roots=[str(p) for p in roots], files_scanned=len(paths), scope=args.scope)
+    if args.project is not None:
+        report['project'] = str(args.project)
     if period_kind == 'month':
         report['month'] = start.strftime('%Y-%m')
     if args.json:
